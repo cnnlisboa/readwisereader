@@ -1817,6 +1817,26 @@ function ReadwiseReader:addToMainMenu(menu_items)
                 end,
             },
             {
+                text = menuIcon(0xF0C5) .. "Articles on my other devices",
+                help_text = "Reader articles your other readers downloaded and this one hasn't. "
+                    .. "Download them from Readwise, or ignore them. Needs the Device Sync plugin.",
+                enabled_func = function() return self:deviceSync() ~= nil end,
+                callback = function()
+                    local device_sync = self:deviceSync()
+                    if device_sync then device_sync:showReaderOnOtherDevices("articles") end
+                end,
+            },
+            {
+                text = menuIcon(0xF02D) .. "Books on my other devices",
+                help_text = "Reader books your other readers downloaded and this one hasn't. "
+                    .. "Download them from Readwise, or ignore them. Needs the Device Sync plugin.",
+                enabled_func = function() return self:deviceSync() ~= nil end,
+                callback = function()
+                    local device_sync = self:deviceSync()
+                    if device_sync then device_sync:showReaderOnOtherDevices("books") end
+                end,
+            },
+            {
                 text = menuIcon(0xF10D) .. "Highlights",
                 help_text = "Read-only access to your Readwise highlights, grouped by Books/Articles/"
                     .. "Tweets/Podcasts. Search stays local to this device; Daily Review shows today's "
@@ -1852,6 +1872,7 @@ function ReadwiseReader:addToMainMenu(menu_items)
                         separator = true,
                         sub_item_table = {
                             { text = "Download Readwise books", callback = function() self:runActionsNow({ "download_books" }) end },
+                            { text = "Download articles", callback = function() self:runActionsNow({ "download_articles" }) end },
                             { text = "Send highlights", callback = function() self:runActionsNow({ "send_highlights" }) end },
                             { text = "Archive and delete finished documents", callback = function() self:runActionsNow({ "archive_finished" }) end },
                             { text = "Sync Readwise Books", callback = function() self:runActionsNow({ "books_status", "books_remote" }) end },
@@ -4318,12 +4339,18 @@ end
 -- full HTML through the documented LIST id parameter only after selection,
 -- then delegates routing, filename creation, HTML/images, cover, metadata, and
 -- collection work to downloadDocument.
-function ReadwiseReader:downloadReaderDocuments(documents)
+-- options.skip_archived: a document archived in Reader since it was listed
+-- (Device Sync passes ids another reader saw) is counted in `archived` and
+-- not downloaded; one deleted from Reader is counted in `gone`.
+function ReadwiseReader:downloadReaderDocuments(documents, options)
+    options = options or {}
     local result = {
         downloaded = 0,
         already_downloaded = 0,
         skipped = 0,
         failed = 0,
+        archived = 0,
+        gone = 0,
         completed_ids = {},
         downloaded_ids = {},
     }
@@ -4369,10 +4396,14 @@ function ReadwiseReader:downloadReaderDocuments(documents)
             local as_epub = self:wantsOriginalEpub(metadata)
             local request_ok, document, request_err = pcall(
                 self.reader_api.getDocument, self.reader_api, id, not as_epub, as_epub)
-            if not request_ok or not document then
+            if options.skip_archived and request_ok and not document and request_err == "not_found" then
+                result.gone = result.gone + 1
+            elseif not request_ok or not document then
                 logger.warn("ReadwiseReader:downloadReaderDocuments: full-content request failed for", id,
                     request_ok and request_err or document)
                 result.failed = result.failed + 1
+            elseif options.skip_archived and document.location == "archive" then
+                result.archived = result.archived + 1
             else
                 -- Keep useful list metadata when a malformed detail field was
                 -- omitted, without ever replacing the returned full HTML or
@@ -5200,6 +5231,86 @@ local function jumpToPercent(ui, percent, context)
     end)
 end
 
+-- ===============================================================================
+-- FOR DEVICE SYNC: READER DOCUMENTS ON OTHER READERS
+-- ===============================================================================
+
+-- "Title [rw-<id>].epub" and "[rw-id_<id>] Title.html" -> "Title".
+local function titleFromFilename(name)
+    local title = name:gsub("%.[%w]+$", ""):gsub("%s*%[rw%-[^%]]+%]%s*", " ")
+    title = title:gsub("^%s+", ""):gsub("%s+$", "")
+    return title ~= "" and title or name
+end
+ReadwiseReader._titleFromFilename = titleFromFilename
+
+-- The Reader documents downloaded on this device, so Device Sync can list
+-- them for the other readers, which download their own copy from Readwise.
+-- Sideloaded books linked to Reader are left out: their files travel through
+-- Drive. No network. Returns
+--   { [reader id] = { title, kind = "book" | "article", category, size } }.
+function ReadwiseReader:downloadedForOtherDevices()
+    local documents = {}
+    for doc_id, filepath in pairs(self:getLocalDocumentPaths()) do
+        local metadata = self.reader_metadata and self.reader_metadata[doc_id] or {}
+        local name = filepath:match("([^/]+)$") or filepath
+        local is_book = metadata.category == "epub" or Paths.isEpubFile(filepath)
+        documents[doc_id] = {
+            title = (type(metadata.title) == "string" and metadata.title ~= "") and metadata.title or titleFromFilename(name),
+            kind = is_book and "book" or "article",
+            category = metadata.category or (is_book and "epub" or nil),
+            size = lfs.attributes(filepath, "size") or 0,
+        }
+    end
+    return documents
+end
+
+-- Every Reader id this device already has (downloads and linked books).
+function ReadwiseReader:readerIdsHere()
+    return self:getDownloadedDocumentIds()
+end
+
+-- Downloads Reader documents another reader has: entries are
+-- { id, title, category }. One Reader request each (the rate limiter paces
+-- them). Archived or deleted ones are skipped and counted. on_done(result)
+-- runs after the summary.
+function ReadwiseReader:downloadForOtherDevices(entries, on_done)
+    if type(entries) ~= "table" or #entries == 0 then return end
+    NetworkMgr:runWhenOnline(function()
+        if not self:validateSettings() then return end
+        Trapper:wrap(function()
+            local result = self:downloadReaderDocuments(entries, { skip_archived = true })
+            if not result.cancelled then
+                local lines = {
+                    result.aborted and "Download cancelled. Finished documents were kept:" or "Download complete:",
+                    string.format("Downloaded: %d", result.downloaded or 0),
+                }
+                if (result.already_downloaded or 0) > 0 then
+                    table.insert(lines, string.format("Already here: %d", result.already_downloaded))
+                end
+                if (result.archived or 0) > 0 then
+                    table.insert(lines, string.format("Archived in Reader, not downloaded: %d", result.archived))
+                end
+                if (result.gone or 0) > 0 then
+                    table.insert(lines, string.format("No longer in Reader: %d", result.gone))
+                end
+                if (result.skipped or 0) > 0 then table.insert(lines, string.format("Skipped: %d", result.skipped)) end
+                if (result.failed or 0) > 0 then table.insert(lines, string.format("Failed: %d", result.failed)) end
+                UIManager:show(InfoMessage:new{ text = table.concat(lines, "\n") })
+            end
+            if on_done then on_done(result) end
+        end)
+    end)
+end
+
+-- Device Sync, when it is installed and new enough to list Reader documents.
+function ReadwiseReader:deviceSync()
+    local device_sync = self.ui and self.ui.device_sync
+    if type(device_sync) == "table" and type(device_sync.showReaderOnOtherDevices) == "function" then
+        return device_sync
+    end
+    return nil
+end
+
 -- Moves Reader forward to local_percent when this device is further ahead; a
 -- document marked finished here is sent as 100% (it stays on the device until
 -- the finished-articles archive action or setting removes it).
@@ -5637,7 +5748,7 @@ function ReadwiseReader:runSynchronize()
 
     -- Books (EPUBs) are filtered by Readwise Books shelf and by the "Download
     -- books" automation mode. Only new downloads: files already here stay.
-    local held_by_shelf, held_by_mode = 0, 0
+    local held_by_shelf, held_by_mode, held_articles = 0, 0, 0
     do
         local others, books_to_get = {}, {}
         if books_shelves then
@@ -5662,6 +5773,30 @@ function ReadwiseReader:runSynchronize()
                 end
             else
                 table.insert(others, document)
+            end
+        end
+        -- Articles (and HTML-only books) follow their own automation mode.
+        local articles_to_get = {}
+        do
+            local kept = {}
+            for _, document in ipairs(others) do
+                if document.category ~= "epub" and not replace_paths[document.id] then
+                    table.insert(articles_to_get, document)
+                else
+                    table.insert(kept, document)
+                end
+            end
+            others = kept
+        end
+        if #articles_to_get > 0 then
+            local wanted = false
+            self:runAutomated("download_articles",
+                string.format("Download %d article(s) from Readwise?", #articles_to_get),
+                function() wanted = true end)
+            if wanted then
+                for _, document in ipairs(articles_to_get) do table.insert(others, document) end
+            else
+                held_articles = #articles_to_get
             end
         end
         if #books_to_get > 0 then
@@ -5701,9 +5836,13 @@ function ReadwiseReader:runSynchronize()
         if #reading.lines > 0 then
             self:showSyncSummary("Sync complete:", reading.lines)
         elseif not self.sync_quiet then
-            local msg = "No new articles found and no changes to process."
+            local msg = held_articles > 0 and "Nothing downloaded and no changes to process."
+                or "No new articles found and no changes to process."
             if existing_count > 0 then
                 msg = msg .. "\n" .. string.format("Skipped %d existing articles.", existing_count)
+            end
+            if held_articles > 0 then
+                msg = msg .. "\n" .. string.format("Articles in Reader not downloaded: %d (Automation, or pick them in Browse Reader)", held_articles)
             end
             UIManager:show(InfoMessage:new{ text = msg })
         end
@@ -5847,6 +5986,9 @@ function ReadwiseReader:runSynchronize()
     end
     if held_by_mode > 0 then
         msg = msg .. "\n" .. string.format("Books waiting to be downloaded (Automation): %d", held_by_mode)
+    end
+    if held_articles > 0 then
+        msg = msg .. "\n" .. string.format("Articles in Reader not downloaded: %d (Automation, or pick them in Browse Reader)", held_articles)
     end
     if books_report and (books_report.sent > 0 or books_report.applied > 0 or books_report.queued > 0
         or (books_report.sessions or 0) > 0 or (books_report.uploaded or 0) > 0) then

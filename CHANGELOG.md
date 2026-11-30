@@ -19,10 +19,17 @@ v2.6 (via [Endle/readwisereader](https://github.com/Endle/readwisereader)). Vers
 - **Device Sync**: positions of Reader documents are left to this plugin, Reader downloads stay out
   of Drive, highlights placed in Reader carry their Reader id so the other reader doesn't place them
   again, and Sync reading data runs Device Sync's pass.
+- **Articles / Books on my other devices** (with Device Sync): the Reader documents your other
+  readers downloaded and this one hasn't. Only ids and titles travel (through Todoist); Download
+  fetches this reader's own copy from Readwise, skipping ones archived or deleted in Reader since.
 - **Readwise Books shelves** in the Library browser, and new books on the chosen shelves now
   download (they were held back until already on the device).
 
 ### Changed
+- **Articles no longer download at every sync.** New Automation mode *Download articles from
+  Readwise at sync*, Manual by default: pick articles in Browse Reader or Articles on my other
+  devices, or choose Automatic to get the old behaviour. **Automation → Run now → Download
+  articles** downloads them once.
 - **Highlights send faster and in the background.** Requests wait only when that endpoint's own
   Readwise limit is close, instead of 3 s before nearly every call (12 highlights placed in Reader
   took 75 s on a Boox). After closing a book, and from "Export highlights to Readwise", sending
