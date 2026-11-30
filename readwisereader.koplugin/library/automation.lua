@@ -19,6 +19,9 @@ Automation.ACTIONS = {
     { id = "books_status",    label = "Send status and rating to Readwise Books", default = "auto" },
     { id = "books_remote",    label = "Apply Readwise Books shelf changes to the device", default = "auto" },
     { id = "download_books",  label = "Download books from Readwise at sync", default = "auto" },
+    -- Off by default: with Device Sync, each reader picks articles from
+    -- "Articles on my other devices" or Browse Reader instead.
+    { id = "download_articles", label = "Download articles from Readwise at sync", default = "manual" },
     { id = "send_highlights", label = "Send highlights at sync", default = "auto" },
     { id = "highlight_tags",  label = "Apply highlight tags at sync", default = "auto" },
     { id = "chapter_headings", label = "Export chapter headings at sync", default = "auto" },

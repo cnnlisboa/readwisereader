@@ -402,6 +402,51 @@ check("EPUB represents the document", paths.book1, directory .. EPUB_NAME)
 check("partial downloads are invisible", paths.book2, nil)
 check("lookup by id prefers the EPUB", rr:findLocalDocumentByReadwiseId("book1"), directory .. EPUB_NAME)
 
+print("\n== Shared with Device Sync by id ==")
+clearDir()
+f = io.open(directory .. EPUB_NAME, "wb"); f:write(EPUB_BYTES); f:close()
+f = io.open(directory .. "[rw-id_art1] Old Essay.html", "w"); f:write("<p>x</p>"); f:close()
+f = io.open(directory .. "Mine.epub", "wb"); f:write(EPUB_BYTES); f:close()
+rr = newPlugin(newApi({}))
+rr.reader_metadata = { book1 = { title = "A Book: The Full Title", category = "epub" } }
+rr.getLinkedReaderIds = function() return { linked1 = true } end
+local shared = rr:downloadedForOtherDevices()
+check("book shared with its Reader title", shared.book1 and shared.book1.title, "A Book: The Full Title")
+check("book kind", shared.book1 and shared.book1.kind, "book")
+check("old-style article title from its name", shared.art1 and shared.art1.title, "Old Essay")
+check("article kind", shared.art1 and shared.art1.kind, "article")
+check("its size", shared.art1 and shared.art1.size, 8)
+check("sideloaded files left to Drive", shared.linked1, nil)
+check("ids here include linked books", rr:readerIdsHere().linked1, true)
+check("title from a new-style name", ReadwiseReader._titleFromFilename("Dune [rw-01abc].epub"), "Dune")
+
+print("\n== Downloading ids another reader saw ==")
+clearDir()
+api = newApi({ html = "<p>Article</p>" })
+local real_get = api.getDocument
+function api.getDocument(self_api, id, with_html, with_raw)
+    if id == "gone1" then return nil, "not_found" end
+    local document = real_get(self_api, id, with_html, with_raw)
+    if id == "old1" then document.location = "archive" end
+    document.title = id
+    return document
+end
+-- No progress dialog here: its drawing needs KOReader.
+local real_progress_start = require("ui/downloadprogress").start
+require("ui/downloadprogress").start = function() return nil end
+rr = newPlugin(api)
+rr.validateSettings = function() return true end
+rr.getLinkedReaderIds = function() return {} end
+rr.showProgress, rr.hideProgress = function() end, function() end
+rr.rememberReaderDocumentClassification = function() end
+local result = rr:downloadReaderDocuments({ { id = "new1", title = "new1" }, { id = "old1", title = "old1" },
+    { id = "gone1", title = "gone1" } }, { skip_archived = true })
+check("the live one downloads", result.downloaded, 1)
+check("an archived one is skipped", result.archived, 1)
+check("a deleted one is counted apart", result.gone, 1)
+check("none failed", result.failed, 0)
+require("ui/downloadprogress").start = real_progress_start
+
 os.execute('rm -rf "' .. root .. '"')
 print(failures == 0 and "\nAll EPUB download tests passed."
     or string.format("\n%d EPUB download test(s) failed.", failures))
