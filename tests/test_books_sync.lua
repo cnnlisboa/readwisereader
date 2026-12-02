@@ -312,12 +312,13 @@ local function mark(name, value) return function() table.insert(order, name); re
 rd.flushPendingLinkSaves, rd.flushPendingTagUpdates, rd.flushPendingNoteUpdates = mark("queue"), function() end, function() end
 rd.cleanupProgressNotes = function() end
 rd.syncLocalPositions = mark("positions", { seeded = 0, pushed = 2 })
-local device_runs = 0
-rd.ui = { device_sync = { syncReadingDataQuietly = function()
-    device_runs = device_runs + 1
-    table.insert(order, "device" .. device_runs)
-    return { sent = 1, received = 0 }
-end } }
+rd.ui = { device_sync = {
+    showReaderOnOtherDevices = function() end,
+    runScopedReading = function(_, mode)
+        table.insert(order, "device:" .. mode)
+        return { sent = 1, received = 0 }
+    end,
+} }
 rd.automationMode = function() return "auto" end
 rd.runAutomated = function(_, _, _, fn) fn() end
 rd.exportHighlights = function(self_, only)
@@ -334,15 +335,15 @@ rd.syncSessions = mark("sessions", 0)
 rd.getLocalBooks = function() return { r1 = "/b/one.epub" } end
 local reading = rd:syncReadingData()
 check("order", table.concat(order, ","),
-    "queue,positions,device1,highlights,tags,book notes,books,device2")
+    "queue,device:position,positions,highlights,tags,book notes,books")
 check("highlights counted", reading.highlights, 3)
-check("summary lines", #reading.lines, 5)
-order, device_runs = {}, 0
+check("summary lines", #reading.lines, 4)
+order = {}
 rd.reader_ids_stamped = 0
 rd.exportHighlights = function(_, only) table.insert(order, "highlights" .. (only and "(books)" or "")); return 0, nil, 0 end
 rd:syncReadingData("books")
-check("books only: highlights limited, no second device pass", table.concat(order, ","),
-    "queue,positions,device1,highlights(books),tags,book notes,books")
+check("books only: highlights limited; device annotations last", table.concat(order, ","),
+    "queue,device:position,positions,highlights(books),tags,book notes,device:annotations,books")
 
 local SyncModes = require("sync_modes")
 check("booksFirst keeps order", table.concat(SyncModes.booksFirst({ "a1", "b1", "a2", "b2" },
@@ -376,12 +377,39 @@ qb.applyPendingHighlightTags = function() table.insert(calls, "tags"); return 0 
 qb.syncBookNotes = function(_, kinds, doc) table.insert(calls, "note:" .. tostring(doc)); return { sent = 0, received = 0, conflicts = 0 } end
 qb.ui = { device_sync = { syncPathQuietly = function(_, path) table.insert(calls, "device:" .. path) end } }
 qb:quickBookSync("/b/Thick Face [rw-bk9].epub")
-check("one book only, ids passed on", table.concat(calls, ","),
-    "highlights:nil:/b/Thick Face [rw-bk9].epub,tags,note:bk9,device:/b/Thick Face [rw-bk9].epub")
+check("one book only; heavy merge stays deferred", table.concat(calls, ","),
+    "highlights:nil:/b/Thick Face [rw-bk9].epub,tags,note:bk9")
 calls = {}
 qb.automationMode = function() return "ask" end
 qb:quickBookSync("/b/Other [rw-bk8].epub")
 check("Ask or Manual: no questions after closing", table.concat(calls, ","), "note:bk8")
+
+print("\n== open document scope and stop checkpoint ==")
+local open = newPlugin(BOOKS, {})
+local path = "/b/Readwise book [rw-only].epub"
+local scoped = {}
+open.ui = { document = { file = path }, device_sync = {
+    showReaderOnOtherDevices = function() end,
+    syncPathQuietly = function(_, requested, mode) table.insert(scoped, mode .. ":" .. requested) end,
+} }
+open.hasAccessToken = function() return true end
+open.getReaderIdentity = function(_, requested) return requested == path and "only" or nil end
+open.exportHighlights = function(_, _, options)
+    check("export contains the open file", options.files[path], true)
+    local total = 0
+    for _ in pairs(options.files) do total = total + 1 end
+    check("no other file exported", total, 1)
+    table.insert(scoped, "export")
+end
+open.syncBookNotes = function(_, _, id) table.insert(scoped, "note:" .. id) end
+open.importOpenReaderHighlights = function(_, requested) table.insert(scoped, "import:" .. requested) end
+local _, cancelled = open:syncDocumentReading(path, true, function(done) return done == 2 end)
+check("stop after export", cancelled, true)
+check("no note or native merge after stop", table.concat(scoped, ","), "position:" .. path .. ",export")
+scoped = {}
+open:syncDocumentReading(path, true)
+check("native merge follows note", table.concat(scoped, ","),
+    "position:" .. path .. ",export,note:only,import:" .. path .. ",annotations:" .. path)
 
 print("\n== highlights read only what changed ==")
 local hp = newPlugin(BOOKS, {})

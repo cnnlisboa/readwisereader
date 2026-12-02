@@ -862,8 +862,33 @@ function BooksSync.install(R, deps)
         return found
     end
 
+    function R:scheduleUploadLinkCheck(delay, remaining)
+        if not self.books_sync_enabled or self.upload_link_check then return end
+        self.upload_link_check = function()
+            self.upload_link_check = nil
+            if not NetworkMgr:isOnline() then return end
+            local active = self.liveInstance and self:liveInstance() or self
+            local ok, err = pcall(active.checkUploads, active)
+            if not ok then logger.warn("ReadwiseReader: could not link uploads", err) end
+            if remaining > 1 then
+                for _, upload in pairs(active.books_uploads) do
+                    if upload.state == "processing" then
+                        active:scheduleUploadLinkCheck(30, remaining - 1)
+                        break
+                    end
+                end
+            end
+        end
+        UIManager:scheduleIn(delay, self.upload_link_check)
+    end
+
     -- Steps 1-3 for one file. Returns true or nil, reason.
     function R:uploadEpub(filepath)
+        local previous = self.books_uploads[filepath]
+        if previous and previous.state == "processing" then
+            self:scheduleUploadLinkCheck(2, 6)
+            return true
+        end
         local size = lfs.attributes(filepath, "size")
         if not size or size <= 0 or size > EpubUpload.MAX_BYTES then
             return nil, "file size not accepted"
@@ -885,6 +910,7 @@ function BooksSync.install(R, deps)
         end
         self.books_uploads[filepath] = { upload_id = raw.upload.id, state = "processing", at = os.time() }
         self:saveSettings()
+        self:scheduleUploadLinkCheck(8, 6)
         return true
     end
 
@@ -894,7 +920,8 @@ function BooksSync.install(R, deps)
     function R:checkUploads()
         local ids, by_id = {}, {}
         for filepath, upload in pairs(self.books_uploads) do
-            if upload.state == "processing" then
+            if upload.state == "processing" or (upload.state == "done" and not self:getLocalBookLink(filepath)
+                    and lfs.attributes(filepath, "mode") == "file") then
                 table.insert(ids, upload.upload_id)
                 by_id[upload.upload_id] = filepath
             end
@@ -910,7 +937,6 @@ function BooksSync.install(R, deps)
                 record.state = "failed"
             elseif record and upload.upload_status == "ready" and type(upload.book) == "table" then
                 record.book_id = upload.book.id
-                record.state = "done"
                 identities = identities or self.reader_api:listEpubIdentities() or {}
                 local matches = BooksMap.matchBooks(identities, { upload.book })
                 local doc_id
@@ -920,6 +946,7 @@ function BooksSync.install(R, deps)
                 if doc_id then
                     local document = self.reader_api:getDocument(doc_id, false)
                     if document and self:linkLocalBookToReader(filepath, document) then
+                        record.state = "done"
                         self.books_ids[doc_id] = upload.book.id
                         linked = linked + 1
                     end

@@ -29,10 +29,11 @@ function LocalLinks.normalizeReaderDocument(document)
         reader_url = stringOrNil(document.url) or stringOrNil(document.reader_url),
         category = stringOrNil(document.category),
         image_url = stringOrNil(document.image_url),
+        fingerprint = stringOrNil(document.fingerprint),
     }
 end
 
-function LocalLinks.set(links, filepath, document)
+function LocalLinks.set(links, filepath, document, fingerprint)
     if type(links) ~= "table" or type(filepath) ~= "string" or filepath == "" then
         return nil
     end
@@ -40,6 +41,7 @@ function LocalLinks.set(links, filepath, document)
     if not link then
         return nil
     end
+    link.fingerprint = stringOrNil(fingerprint) or link.fingerprint
     links[filepath] = link
     return link
 end

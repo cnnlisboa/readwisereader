@@ -138,8 +138,8 @@ end
 
 -- Reader highlight documents updated since `since` (ISO time), for checking
 -- whether an interrupted placement arrived. Returns the list, or nil, err.
-function ReaderHighlights:listSince(since, max_pages)
-    local results, cursor = {}, nil
+function ReaderHighlights:listSince(since, max_pages, page_cursor)
+    local results, cursor = {}, page_cursor
     for _ = 1, max_pages or 10 do
         local endpoint = "/list/?category=highlight&updatedAfter=" .. since
         if cursor then endpoint = endpoint .. "&pageCursor=" .. tostring(cursor) end
@@ -151,7 +151,7 @@ function ReaderHighlights:listSince(since, max_pages)
         cursor = stringOrNil(response.nextPageCursor)
         if not cursor then break end
     end
-    return results
+    return results, nil, cursor
 end
 
 return ReaderHighlights

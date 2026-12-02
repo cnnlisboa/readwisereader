@@ -96,7 +96,7 @@ function Progress.decide(remote, state)
     if progress == nil then
         return nil, "no remote progress"
     end
-    if progress <= MIN_PROGRESS then
+    if progress <= (state.minimum or MIN_PROGRESS) then
         return nil, "remote progress is negligible"
     end
     if progress >= 1 then
@@ -117,7 +117,7 @@ function Progress.decide(remote, state)
     end
 
     local local_percent = tonumber(state.local_percent)
-    if local_percent and progress <= local_percent + DEAD_BAND then
+    if local_percent and progress <= local_percent + (state.dead_band or DEAD_BAND) then
         return nil, "within the dead band"
     end
 
@@ -161,17 +161,17 @@ function Progress.decidePush(local_percent, state)
     if percent == nil or percent < 0 or percent > 1 then
         return nil, "no local progress"
     end
-    if percent <= MIN_PROGRESS then
+    if percent <= (state.minimum or MIN_PROGRESS) then
         return nil, "local progress is negligible"
     end
 
     local pushed = tonumber(state.pushed_percent)
-    if pushed and math.abs(percent - pushed) <= DEAD_BAND then
+    if pushed and math.abs(percent - pushed) <= (state.dead_band or DEAD_BAND) then
         return nil, "already sent"
     end
 
     local remote = tonumber(state.remote_percent)
-    if remote and percent <= remote + DEAD_BAND then
+    if remote and percent <= remote + (state.dead_band or DEAD_BAND) then
         return nil, "Reader is not behind"
     end
 

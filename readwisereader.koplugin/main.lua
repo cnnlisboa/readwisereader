@@ -62,6 +62,7 @@ local util = require("util")
 local Covers = require("library/covers")
 local Epub = require("library/epub")
 local LocalLinks = require("library/local_links")
+local ReaderHighlightImport = require("library/reader_highlight_import")
 local Paths = require("library/paths")
 local Progress = require("library/progress")
 local ProgressNote = require("library/progress_note")
@@ -235,6 +236,7 @@ function ReadwiseReader:init()
     -- path, never a title match, so two editions with the same name cannot be
     -- silently routed to the wrong Reader document.
     self.local_book_links = settings.local_book_links or {}
+    self.reader_highlight_import = settings.reader_highlight_import or {}
 
     -- Initialize image download settings
     self.download_images = settings.download_images == nil and true or settings.download_images
@@ -668,15 +670,59 @@ function ReadwiseReader:removeReaderMetadata(document_id)
 end
 
 function ReadwiseReader:getLocalBookLink(filepath)
-    return LocalLinks.get(self.local_book_links, filepath)
+    local direct = LocalLinks.get(self.local_book_links, filepath)
+    if direct or type(filepath) ~= "string" or not Paths.isEpubFile(filepath)
+        or not next(self.local_book_links or {}) then return direct end
+    self.local_link_path_cache = self.local_link_path_cache or {}
+    local cached = self.local_link_path_cache[filepath]
+    if cached ~= nil then return cached or nil end
+    local found, fingerprint
+    for old_path, raw in pairs(self.local_book_links) do
+        if raw.fingerprint and lfs.attributes(old_path, "mode") ~= "file" then
+            fingerprint = fingerprint or util.partialMD5(filepath)
+            if fingerprint == raw.fingerprint then
+                if found and found.id ~= raw.id then
+                    self.local_link_path_cache[filepath] = false
+                    return nil
+                end
+                found = LocalLinks.get(self.local_book_links, old_path)
+            end
+        end
+    end
+    self.local_link_path_cache[filepath] = found or false
+    if found then
+        self.local_book_links[filepath] = found
+        self:saveSettings()
+        self:publishDeviceInventorySoon()
+    end
+    return found
 end
 
 function ReadwiseReader:linkLocalBookToReader(filepath, document)
-    local link = LocalLinks.set(self.local_book_links, filepath, document)
+    local link = LocalLinks.set(self.local_book_links, filepath, document, util.partialMD5(filepath))
     if not link then
         return nil
     end
+    self.local_link_path_cache = nil
     self:saveSettings()
+    self:publishDeviceInventorySoon()
+    if self.sync_reading_progress then
+        local percent, _, finished
+        if self:isDocumentOpen(filepath) then
+            percent, finished = self:getCurrentLocalProgress(filepath)
+        else
+            percent, _, finished = self:readLocalProgressState(filepath)
+        end
+        if percent or finished then
+            self:queueReaderWork(filepath, link.id, {
+                position = true, percent = percent or 1, category = link.category or false, finished = finished == true,
+            })
+            UIManager:scheduleIn(2, function()
+                local live = self:liveInstance()
+                if live then live:retryReaderWork() end
+            end)
+        end
+    end
     return link
 end
 
@@ -696,10 +742,20 @@ function ReadwiseReader:getLinkedReaderIds()
 end
 
 function ReadwiseReader:removeLocalBookLink(filepath)
-    if not LocalLinks.remove(self.local_book_links, filepath) then
-        return false
+    local link = self:getLocalBookLink(filepath)
+    if not link then return false end
+    LocalLinks.remove(self.local_book_links, filepath)
+    if link.fingerprint then
+        for old_path, old_link in pairs(self.local_book_links) do
+            if old_link.id == link.id and old_link.fingerprint == link.fingerprint
+                and lfs.attributes(old_path, "mode") ~= "file" then
+                self.local_book_links[old_path] = nil
+            end
+        end
     end
+    self.local_link_path_cache = nil
     self:saveSettings()
+    self:publishDeviceInventorySoon()
     return true
 end
 
@@ -964,6 +1020,10 @@ end
 function ReadwiseReader:getLinkedCurrentLocalBook()
     local local_book = self:getCurrentLocalBook()
     local link = local_book and self:getLocalBookLink(local_book.filepath) or nil
+    if local_book and not link then
+        local id = self:getDocumentIdFromPath(local_book.filepath)
+        if id then link = (self.reader_metadata or {})[id] or { id = id } end
+    end
     return local_book, link
 end
 
@@ -1662,12 +1722,6 @@ function ReadwiseReader:startBackgroundExport(plan)
                     timeout = 2,
                 })
             end
-            local device_sync = live and live.ui and live.ui.device_sync
-            if device_sync and device_sync.syncPathQuietly and NetworkMgr:isOnline() then
-                for file in pairs(plan.stamped_files) do
-                    pcall(device_sync.syncPathQuietly, device_sync, file)
-                end
-            end
         end
         local pending = BackgroundJob.pending
         BackgroundJob.pending = nil
@@ -1763,20 +1817,20 @@ function ReadwiseReader:addToMainMenu(menu_items)
         text = "Readwise Reader",
         sub_item_table = {
             {
-                text = menuIcon(0xF021) .. "Sync reading data",
-                help_text = "Only documents already on this device, books first: reading positions, "
-                    .. "highlights and notes (to Readwise and to your other readers), highlight tags, "
-                    .. "book notes, and Readwise Books status and rating. Nothing is downloaded or deleted.",
+                text = menuIcon(0xF021) .. "Quick sync",
+                help_text = "Sync reading position, send highlights to Readwise, and sync the document note. "
+                    .. "With a document open, syncs only that document.",
                 callback = function()
                     self:startSync("reading")
                 end,
             },
             {
-                text = menuIcon(0xF02D) .. "Sync books",
-                help_text = "Reading data for books, then books from your chosen Readwise Books shelves, "
-                    .. "uploads, and finished books.",
+                text = menuIcon(0xF02D) .. "Sync highlights between devices",
+                help_text = "Sync KOReader highlights, attached notes and bookmarks through Device Sync.",
+                enabled_func = function() return self:deviceSync() ~= nil end,
                 callback = function()
-                    self:startSync("books")
+                    local device = self:deviceSync()
+                    if device then device:syncAllReadingData("annotations") end
                 end,
             },
             {
@@ -1985,6 +2039,35 @@ function ReadwiseReader:addToMainMenu(menu_items)
                         end,
                     },
                 },
+            },
+            {
+                text = "Remove local download",
+                enabled_func = function()
+                    local book = self:getCurrentLocalBook()
+                    return book and self:getDocumentIdFromPath(book.filepath) ~= nil
+                end,
+                callback = function()
+                    local book = self:getCurrentLocalBook()
+                    if not book then return end
+                    UIManager:show(ConfirmBox:new{
+                        text = "Remove this download from this device? It stays in Readwise Reader and can be downloaded again.",
+                        ok_callback = function()
+                            local device = self:deviceSync()
+                            if not device or not device.preserveOpenReading or not device:preserveOpenReading() then
+                                UIManager:show(InfoMessage:new{ text = "Could not save the reading data. The download was kept." })
+                                return
+                            end
+                            self.ui:onClose()
+                            UIManager:scheduleIn(1, function()
+                                if not FileManager:deleteFile(book.filepath, true) then
+                                    UIManager:show(InfoMessage:new{ text = "Could not remove the local download." })
+                                end
+                                local live = self:liveInstance()
+                                if live then live:publishDeviceInventorySoon() end
+                            end)
+                        end,
+                    })
+                end,
             },
             {
                 text = "Go to download folder",
@@ -3102,6 +3185,11 @@ end
 -- so a link queued while offline is retried without the user having to do
 -- anything.
 function ReadwiseReader:onNetworkConnected()
+    if self.books_sync_enabled and self.books_uploads and next(self.books_uploads) then
+        self:scheduleUploadLinkCheck(8, 3)
+    end
+    UIManager:scheduleIn(1, function() self:retryReaderWork() end)
+    UIManager:scheduleIn(8, function() self:retryReaderWork(true) end)
     if self.pending_link_saves and #self.pending_link_saves > 0 then
         self:flushPendingLinkSaves(false)
     end
@@ -3741,11 +3829,18 @@ function ReadwiseReader:findLocalDocumentByReadwiseId(readwise_id)
 end
 
 -- Reader id -> local path for every downloaded document, in one scan.
-function ReadwiseReader:getLocalDocumentPaths()
+function ReadwiseReader:getLocalDocumentPaths(include_links)
     local paths = {}
     self:forEachLocalDocument(function(doc_id, filepath)
         paths[doc_id] = Paths.preferredDocumentPath(paths[doc_id], filepath)
     end)
+    if include_links then
+        for filepath, link in pairs(self.local_book_links or {}) do
+            if not paths[link.id] and lfs.attributes(filepath, "mode") == "file" then
+                paths[link.id] = filepath
+            end
+        end
+    end
     return paths
 end
 
@@ -4247,6 +4342,12 @@ function ReadwiseReader:downloadDocument(document, options)
     end
 
     self:finishDownloadedDocument(document, filepath, directory)
+    local restored_position = self.restoreDeviceReading and self:restoreDeviceReading(filepath)
+    if restored_position then
+        self.pending_progress_seeds[document.id] = nil
+        self:saveSettings()
+    end
+    self:publishDeviceInventorySoon()
     return "downloaded"
 end
 
@@ -4959,6 +5060,88 @@ end
 -- KOReader's annotation list for a file and a function that saves it: the
 -- live list for the open document, otherwise the sidecar's. nil when the
 -- file has none.
+function ReadwiseReader:importOpenReaderHighlights(path)
+    if not self:isDocumentOpen(path) or not self:hasAccessToken() then return 0 end
+    local document, annotation = self.ui.document, self.ui.annotation
+    if not document.findAllText or not annotation or not annotation.addItem then return 0 end
+    local id = self:getReaderIdentity(path)
+    if not id then return 0 end
+    local state = self.reader_highlight_import
+    local since = state.since or "2000-01-01T00:00:00Z"
+    local started = state.started or os.date("!%Y-%m-%dT%H:%M:%SZ", os.time() - 60)
+    local now = os.time()
+    if state.cursor or not state.checked_at or now - state.checked_at >= 60 then
+        local highlights, err, next_cursor = self.reader_highlights_api:listSince(since, 1, state.cursor)
+        if not highlights then return nil, err end
+        state.documents = state.documents or {}
+        for _, remote in ipairs(highlights) do
+            if type(remote.parent_id) == "string" and type(remote.id) == "string" then
+                local by_id = state.documents[remote.parent_id] or {}
+                state.documents[remote.parent_id] = by_id
+                by_id[remote.id] = {
+                    id = remote.id, notes = remote.notes, content = remote.content or remote.html_content or remote.title,
+                    saved_using = remote.saved_using, created_at = remote.created_at,
+                }
+            end
+        end
+        state.cursor, state.started = next_cursor, next_cursor and started or nil
+        if not next_cursor then state.since, state.checked_at = started, now end
+    end
+    if not self:isDocumentOpen(path) then return 0 end
+    local known = {}
+    local field = ReaderHighlightIds.READER_ID_FIELD
+    for _, item in ipairs(annotation.annotations) do
+        if item[field] then known[item[field]] = item end
+    end
+    state.attempted = state.attempted or {}
+    local attrs = lfs.attributes(path) or {}
+    local rendering = path .. ":" .. tostring(attrs.size) .. ":" .. tostring(attrs.modification)
+    local attempted = state.attempted[rendering] or {}
+    state.attempted[rendering] = attempted
+    local added, modified, searches = 0, false, 0
+    for _, remote in pairs((state.documents or {})[id] or {}) do
+        if type(remote.id) == "string" then
+            local item = known[remote.id]
+            if item then
+                -- Leave KOReader-originated highlights to the export ledger.
+                if item.readwise_imported and item.readwise_import_note ~= (remote.notes or "") then
+                    item.note = ReaderHighlightImport.mergeNote(item.note, remote.notes, item.readwise_import_note)
+                    item.readwise_import_note = remote.notes or ""
+                    item.datetime_updated = os.date("%Y-%m-%d %H:%M:%S")
+                    modified = true
+                end
+            elseif remote.saved_using ~= "koreader" and searches < 5 and attempted[remote.id] ~= remote.content then
+                local quote = remote.content
+                searches = searches + 1
+                attempted[remote.id] = quote or false
+                if type(quote) == "string" then
+                    quote = quote:gsub("<[^>]+>", " "):gsub("&nbsp;", " "):gsub("&quot;", '"')
+                        :gsub("&#39;", "'"):gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&amp;", "&")
+                end
+                local from, to = ReaderHighlightImport.anchor(document, quote)
+                if from then
+                    local note = remote.notes or ""
+                    local stamp = tonumber(Progress.toEpoch(remote.created_at or remote.saved_at)) or os.time()
+                    item = {
+                        pos0 = from, pos1 = to, page = from, text = quote, drawer = "lighten",
+                        datetime = os.date("%Y-%m-%d %H:%M:%S", stamp),
+                        note = note ~= "" and note or nil, [field] = remote.id,
+                        readwise_imported = true, readwise_import_note = note,
+                    }
+                    annotation:addItem(item)
+                    known[remote.id], added, modified = item, added + 1, true
+                end
+            end
+        end
+    end
+    if modified then
+        annotation:onSaveSettings()
+        self.ui:handleEvent(Event:new("AnnotationsModified", { nb_highlights_added = added }))
+    end
+    self:saveSettings()
+    return added
+end
+
 function ReadwiseReader:annotationsForFile(filepath)
     if type(filepath) ~= "string" then return nil end
     if self:isDocumentOpen(filepath) then
@@ -5195,7 +5378,8 @@ function ReadwiseReader:getReaderIdentity(filepath)
     end
     local doc_id = self:getDocumentIdFromPath(filepath)
     if doc_id then
-        return doc_id, nil
+        local metadata = (self.reader_metadata or {})[doc_id]
+        return doc_id, metadata and metadata.category
     end
     local link = self:getLocalBookLink(filepath)
     if link then
@@ -5250,8 +5434,8 @@ ReadwiseReader._titleFromFilename = titleFromFilename
 --   { [reader id] = { title, kind = "book" | "article", category, size } }.
 function ReadwiseReader:downloadedForOtherDevices()
     local documents = {}
-    for doc_id, filepath in pairs(self:getLocalDocumentPaths()) do
-        local metadata = self.reader_metadata and self.reader_metadata[doc_id] or {}
+    for doc_id, filepath in pairs(self:getLocalDocumentPaths(true)) do
+        local metadata = self:getLocalBookLink(filepath) or (self.reader_metadata or {})[doc_id] or {}
         local name = filepath:match("([^/]+)$") or filepath
         local is_book = metadata.category == "epub" or Paths.isEpubFile(filepath)
         documents[doc_id] = {
@@ -5311,6 +5495,25 @@ function ReadwiseReader:deviceSync()
     return nil
 end
 
+-- A download can finish while the file browser or the reader is active.
+function ReadwiseReader:publishDeviceInventorySoon()
+    local device = self:deviceSync()
+    if device and device.scheduleReaderInventory then
+        device:scheduleReaderInventory()
+    end
+end
+
+function ReadwiseReader:restoreDeviceReading(filepath)
+    local device = self:deviceSync()
+    if not device or not device.restoreDownloadedReading then return end
+    local ok, restored, err = pcall(device.restoreDownloadedReading, device, filepath)
+    if not ok or not restored then
+        logger.warn("ReadwiseReader: could not restore Device Sync data", ok and err or restored)
+        return false
+    end
+    return (restored.received or 0) > 0
+end
+
 -- Moves Reader forward to local_percent when this device is further ahead; a
 -- document marked finished here is sent as 100% (it stays on the device until
 -- the finished-articles archive action or setting removes it).
@@ -5324,6 +5527,7 @@ function ReadwiseReader:pushReadingProgress(doc_id, local_percent, document, cat
     local state = self.progress_state[doc_id] or {}
     local ready, reason = Progress.decidePush(local_percent, {
         pushed_percent = state.pushed_percent,
+        minimum = 0.001, dead_band = 0.0025,
         finished = finished,
         category = category or (document and document.category),
     })
@@ -5334,13 +5538,13 @@ function ReadwiseReader:pushReadingProgress(doc_id, local_percent, document, cat
 
     if not document then
         if not NetworkMgr:isOnline() then
-            return false
+            return false, "offline"
         end
         local err, status
         document, err, status = self.reader_api:getDocument(doc_id, false)
         if not document then
             logger.warn("ReadwiseReader:pushReadingProgress: could not read", doc_id, err, status)
-            return false
+            return false, err or "Reader unavailable"
         end
     end
 
@@ -5350,6 +5554,7 @@ function ReadwiseReader:pushReadingProgress(doc_id, local_percent, document, cat
     value, reason = Progress.decidePush(local_percent, {
         pushed_percent = state.pushed_percent,
         remote_percent = remote,
+        minimum = 0.001, dead_band = 0.0025,
         finished = finished,
         category = document.category,
     })
@@ -5363,11 +5568,59 @@ function ReadwiseReader:pushReadingProgress(doc_id, local_percent, document, cat
         had_note_line and notes or nil)
     if not sent then
         logger.warn("ReadwiseReader:pushReadingProgress: could not send", doc_id, err, status)
-        return false
+        return false, err or "Reader update failed"
     end
     self:recordProgressState(doc_id, { pushed_percent = value, remote_percent = value })
     logger.dbg("ReadwiseReader:pushReadingProgress: sent", doc_id, "at", value)
     return true
+end
+
+local function readerOutbox()
+    return LuaSettings:open(DataStorage:getSettingsDir() .. "/readwisereader_pending.lua")
+end
+
+function ReadwiseReader:queueReaderWork(path, id, values)
+    local outbox = readerOutbox()
+    local queued = outbox:readSetting("documents") or {}
+    local work = queued[path] or {}
+    for key, value in pairs(values) do work[key] = value end
+    work.id = id or work.id
+    queued[path] = (work.position or work.highlights or work.note) and work or nil
+    outbox:saveSetting("documents", queued)
+    outbox:flush()
+end
+
+local reader_outbox_running
+function ReadwiseReader:retryReaderWork(include_notes)
+    if reader_outbox_running or not self:hasAccessToken() or not NetworkMgr:isOnline() then return end
+    local queued = readerOutbox():readSetting("documents") or {}
+    if not next(queued) then return end
+    reader_outbox_running = true
+    local ok, err = pcall(function()
+        for path, work in pairs(queued) do
+            if work.position and work.id then
+                local _, failure = self:pushReadingProgress(work.id, work.percent, nil, work.category or nil, work.finished)
+                if not failure then self:queueReaderWork(path, nil, { position = false }) end
+            end
+        end
+        if include_notes and not (self.ui and self.ui.document) then
+            for path, work in pairs(queued) do
+                if work.highlights and lfs.attributes(path, "mode") == "file" then
+                    local _, failure, count = self:exportHighlights(nil, { files = { [path] = true } })
+                    if not failure and (count or 0) == 0 then self:queueReaderWork(path, nil, { highlights = false }) end
+                end
+                if work.note and work.id then
+                    local summary = self:syncBookNotes(nil, work.id)
+                    if summary and (summary.failures or 0) == 0 then
+                        self:queueReaderWork(path, nil, { note = false })
+                    end
+                end
+            end
+        end
+        self:saveSettings()
+    end)
+    reader_outbox_running = false
+    if not ok then logger.warn("ReadwiseReader: retrying reading progress", err) end
 end
 
 -- Close and sleep: send the open document's position. Never turns Wi-Fi on;
@@ -5389,21 +5642,20 @@ function ReadwiseReader:pushOpenDocumentProgress(trigger)
     end
     local percent, finished = self:getCurrentLocalProgress(filepath)
     local function push()
-        local ok, result = pcall(function()
-            return self:withFastRequests(function()
-                return self:pushReadingProgress(doc_id, percent, nil, category, finished)
-            end)
-        end)
-        if not ok then
-            logger.warn("ReadwiseReader:pushOpenDocumentProgress (" .. trigger .. "): failed", result)
-        elseif result then
-            self:saveSettings()
-        end
+        if percent == nil and not finished then return end
+        self:queueReaderWork(filepath, doc_id, {
+            position = true, percent = percent or 1, category = category or false, finished = finished == true,
+        })
+        if trigger == "pages" then self:retryReaderWork() end
     end
     self:runAutomated("push_progress", "Send your reading position to Readwise Reader?", push)
 end
 
 function ReadwiseReader:onCloseDocument()
+    if self.pending_reader_annotations then
+        UIManager:unschedule(self.pending_reader_annotations)
+        self.pending_reader_annotations = nil
+    end
     if self.pending_pull then
         UIManager:unschedule(self.pending_pull)
         self.pending_pull = nil
@@ -5413,17 +5665,34 @@ function ReadwiseReader:onCloseDocument()
         self.pending_books_open = nil
     end
     self:pushOpenDocumentProgress("close")
+    UIManager:scheduleIn(1, function()
+        local live = self:liveInstance()
+        if live then live:retryReaderWork() end
+    end)
     local filepath = self.ui and self.ui.document and self.ui.document.file
+    if filepath and self.close_sync_mode ~= "off" and self:hasAccessToken() then
+        local doc_id = self:getReaderIdentity(filepath)
+        self:queueReaderWork(filepath, doc_id, {
+            highlights = self:automationMode("send_highlights") == "auto",
+            note = doc_id ~= nil,
+        })
+    end
     if filepath then
+        UIManager:scheduleIn(6, function()
+            local live = self:liveInstance()
+            if not live then return end
+            local ok, err = pcall(function() live:retryReaderWork(true) end)
+            if not ok then logger.warn("ReadwiseReader:onCloseDocument: reading data update failed", err) end
+        end)
+        -- These calls capture a session from the reader before it is detached.
+        -- The Books plugin has its own pending updates.
         local ok, err = pcall(function()
             self:booksOnClose(filepath)
             self:sessionsOnClose(filepath)
         end)
-        if not ok then
-            logger.warn("ReadwiseReader:onCloseDocument: Readwise Books update failed", err)
-        end
+        if not ok then logger.warn("ReadwiseReader:onCloseDocument: Books update failed", err) end
     end
-    self:scheduleAutoSync(filepath)
+    if self.close_sync_mode ~= "book" then self:scheduleAutoSync(filepath) end
 end
 
 function ReadwiseReader:onSuspend()
@@ -5434,6 +5703,8 @@ function ReadwiseReader:onSuspend()
 end
 
 function ReadwiseReader:onResume()
+    UIManager:scheduleIn(3, function() self:retryReaderWork() end)
+    UIManager:scheduleIn(8, function() self:retryReaderWork(true) end)
     BackgroundJob.resume(function() return NetworkMgr:isOnline() end, 30)
 end
 
@@ -5479,10 +5750,12 @@ function ReadwiseReader:pullProgressOnOpen(doc_id, filepath, page_at_open)
         return
     end
     local local_percent, sidecar_mtime = self:readLocalProgressState(filepath)
+    local previous = self.progress_state[doc_id] or {}
     local seed, reason = Progress.decide(document, {
-        seen_last_opened_at = (self.progress_state[doc_id] or {}).last_opened_at,
+        seen_last_opened_at = previous.last_opened_at,
         local_percent = local_percent,
         sidecar_mtime = sidecar_mtime,
+        minimum = 0.001, dead_band = 0.0025,
     })
     self:recordProgressState(doc_id, {
         last_opened_at = document.last_opened_at,
@@ -5525,6 +5798,18 @@ function ReadwiseReader:onReaderReady()
     local document = self.ui and self.ui.document
     local filepath = document and document.file
     pcall(function() self:registerHighlightTagsButton() end)
+    if filepath and self:getReaderIdentity(filepath) then
+        local page = self:currentPageNumber()
+        self.pending_reader_annotations = function()
+            self.pending_reader_annotations = nil
+            if NetworkMgr:isOnline() and self:isDocumentOpen(filepath)
+                    and self:currentPageNumber() == page then
+                local ok, err = pcall(self.importOpenReaderHighlights, self, filepath)
+                if not ok then logger.warn("ReadwiseReader: annotation import failed", err) end
+            end
+        end
+        UIManager:scheduleIn(20, self.pending_reader_annotations)
+    end
 
     if filepath and self.books_sync_enabled then
         self.pending_books_open = function()
@@ -5627,14 +5912,14 @@ end
 -- mode: "reading" (Sync reading data), "books" (Sync books) or "all"
 -- (default, Sync all); see sync_modes.lua. quiet: automatic sync, no
 -- summary when nothing changed.
-function ReadwiseReader:synchronize(mode, quiet)
+function ReadwiseReader:synchronize(mode, quiet, checkpoint)
     -- The download loop blocks, so UIManager never gets to dispatch a Cancel
     -- tap unless the work runs in a coroutine that can yield back to it.
     -- Trapper:wrap also keeps the device awake and logs any error with a
     -- stacktrace, which a bare coroutine would swallow.
     local co, is_main = coroutine.running()
     if not co or is_main then
-        Trapper:wrap(function() self:synchronize(mode, quiet) end)
+        Trapper:wrap(function() self:synchronize(mode, quiet, checkpoint) end)
         return
     end
     if self.sync_running then
@@ -5650,7 +5935,7 @@ function ReadwiseReader:synchronize(mode, quiet)
     local run = mode == "reading" and self.runReadingDataSync
         or mode == "books" and self.runBooksSync
         or self.runSynchronize
-    local ok, err = pcall(run, self)
+    local ok, err = pcall(run, self, checkpoint)
     self.sync_running = false
     self.sync_quiet = false
     self.sync_highlights_ok = false
@@ -5659,7 +5944,7 @@ function ReadwiseReader:synchronize(mode, quiet)
     end
 end
 
-function ReadwiseReader:runSynchronize()
+function ReadwiseReader:runSynchronize(checkpoint)
     local info = not self.sync_quiet and InfoMessage:new{ text = "Connecting to Readwise Reader…" } or nil
     if info then UIManager:show(info) end
 
@@ -5674,7 +5959,8 @@ function ReadwiseReader:runSynchronize()
 
     -- Reading data first (positions, highlights, notes, Readwise Books),
     -- then what Sync books and the articles add: downloads and removals.
-    local reading = self:syncReadingData("all")
+    local reading = self:syncReadingData("all", checkpoint)
+    if reading.cancelled or (checkpoint and checkpoint(5, 6, "Book and article files")) then return end
     local highlights_exported = reading.highlights or 0
     local tags_applied = reading.tags or 0
     local books_shelves, books_report = reading.books_shelves, reading.books_report
@@ -5862,7 +6148,7 @@ function ReadwiseReader:runSynchronize()
     -- Only raise the dialog when there is something to download; cleanup-only
     -- runs reach here with an empty list and should not flash a bar.
     local progress
-    if #filtered_documents > 0 then
+    if #filtered_documents > 0 and not checkpoint then
         progress = DownloadProgress.start{
             title = "Downloading articles",
             total = #filtered_documents,
@@ -5871,7 +6157,12 @@ function ReadwiseReader:runSynchronize()
     self.active_progress = progress
 
     for i, document in ipairs(filtered_documents) do
-        if progress then
+        if checkpoint then
+            if checkpoint(i + 4, #filtered_documents + 5, document.title) then
+                cancelled = true
+                break
+            end
+        elseif progress then
             if progress:update({ done = i - 1, item = document.title, force = true }) then
                 cancelled = true
                 break
@@ -6043,6 +6334,7 @@ function ReadwiseReader:saveSettings()
         document_source_urls = self.document_source_urls,
         reader_metadata = self.reader_metadata,
         local_book_links = self.local_book_links,
+        reader_highlight_import = self.reader_highlight_import,
         download_images = self.download_images,
         max_image_size_mb = self.max_image_size_mb,
         download_covers = self.download_covers,
