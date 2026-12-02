@@ -132,34 +132,55 @@ function BookNotes.install(R, deps)
     -- only_doc: just that Reader document (quick sync after closing a book).
     -- Returns { sent, received, conflicts }.
     function R:syncBookNotes(kinds, only_doc)
-        local report = { sent = 0, received = 0, conflicts = 0 }
+        local report = { sent = 0, received = 0, conflicts = 0, failures = 0 }
         local notes = self:listWriterDeckBookNotes()
-        if next(notes) == nil then return report end
+        local paths = only_doc and {} or (self.getLocalDocumentPaths and self:getLocalDocumentPaths(true) or {})
+        if only_doc then paths[only_doc] = true end
+        for id in pairs(notes) do paths[id] = true end
+        local deck = self.ui and self.ui.writer_deck
         local books = kinds == "books" and self:localBookIds() or nil
-        for doc_id, note in pairs(notes) do
+        for doc_id in pairs(paths) do
             if (not books or books[doc_id]) and (not only_doc or only_doc == doc_id) then
                 local document, err, status = self.reader_api:getDocument(doc_id, false)
                 if not document then
+                    report.failures = report.failures + 1
                     logger.warn("ReadwiseReader:syncBookNotes: could not read", doc_id, err, status)
                 else
-                    local state = self.book_notes_state[doc_id]
-                    local local_text = BookNotes.strip(note.body)
-                    local decision = BookNotes.decide(local_text, document.notes, state and state.text)
-                    local ok = true
-                    if decision.action == "push" or decision.action == "conflict" then
-                        local sent, send_err = self:updateReaderDocumentNotes(doc_id, decision.text)
-                        ok = sent ~= nil and sent ~= false
-                        if ok then report.sent = report.sent + 1
-                        else logger.warn("ReadwiseReader:syncBookNotes: could not send", doc_id, send_err) end
+                    local note = notes[doc_id]
+                    if not note and deck and deck.store and BookNotes.strip(document.notes) ~= "" then
+                        local candidate = deck.store:bookNote(document.title or doc_id, document.author or "")
+                        if not candidate.meta.readwise_id or candidate.meta.readwise_id == doc_id then
+                            candidate.meta.readwise_id = doc_id
+                            if not candidate.path then candidate.text = BookNotes.strip(document.notes) end
+                            local saved = deck.store:save(candidate)
+                            if saved then
+                                note = { path = saved.path, meta = saved.meta, body = saved.text }
+                            else
+                                report.failures = report.failures + 1
+                            end
+                        end
                     end
-                    if ok and (decision.action == "pull" or decision.action == "conflict") then
-                        local written, write_err = self:writeWriterDeckNote(note, decision.text)
-                        ok = written == true
-                        if ok then report.received = report.received + 1
-                        else logger.warn("ReadwiseReader:syncBookNotes: could not write", note.path, write_err) end
+                    if note then
+                        local state = self.book_notes_state[doc_id]
+                        local local_text = BookNotes.strip(note.body)
+                        local decision = BookNotes.decide(local_text, document.notes, state and state.text)
+                        local ok = true
+                        if decision.action == "push" or decision.action == "conflict" then
+                            local sent, send_err = self:updateReaderDocumentNotes(doc_id, decision.text)
+                            ok = sent ~= nil and sent ~= false
+                            if ok then report.sent = report.sent + 1
+                            else logger.warn("ReadwiseReader:syncBookNotes: could not send", doc_id, send_err) end
+                        end
+                        if ok and (decision.action == "pull" or decision.action == "conflict") then
+                            local written, write_err = self:writeWriterDeckNote(note, decision.text)
+                            ok = written == true
+                            if ok then report.received = report.received + 1
+                            else logger.warn("ReadwiseReader:syncBookNotes: could not write", note.path, write_err) end
+                        end
+                        if decision.action == "conflict" then report.conflicts = report.conflicts + 1 end
+                        if ok then self.book_notes_state[doc_id] = { text = decision.text }
+                        else report.failures = report.failures + 1 end
                     end
-                    if decision.action == "conflict" then report.conflicts = report.conflicts + 1 end
-                    if ok then self.book_notes_state[doc_id] = { text = decision.text } end
                 end
             end
         end

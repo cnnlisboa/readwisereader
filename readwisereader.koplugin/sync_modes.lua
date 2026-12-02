@@ -118,7 +118,7 @@ function SyncModes.install(R, deps)
                 end
             end
         end
-        local local_paths = self:getLocalDocumentPaths()
+        local local_paths = self:getLocalDocumentPaths(true)
         local function isBook(doc_id) return self:isBookFile(doc_id, local_paths[doc_id]) end
 
         local here, changed_ids = {}, {}
@@ -159,18 +159,75 @@ function SyncModes.install(R, deps)
     -- Highlights, notes and bookmarks between readers, plus Writer Deck
     -- notes, through the Device Sync plugin when it is installed. Returns its
     -- report or nil.
-    function R:runDeviceSync()
-        local device_sync = self.ui and self.ui.device_sync
-        if type(device_sync) ~= "table" or type(device_sync.syncReadingDataQuietly) ~= "function" then
-            return nil
+    function R:runDeviceSync(mode, checkpoint)
+        local device_sync = self:deviceSync()
+        if not device_sync then return nil end
+        if type(device_sync.runScopedReading) == "function" then
+            return device_sync:runScopedReading(mode, checkpoint)
         end
-        local ok, report, err = pcall(device_sync.syncReadingDataQuietly, device_sync)
-        if not ok then
-            logger.warn("ReadwiseReader:runDeviceSync: failed", report)
-            return nil
+        if mode == "annotations" and not self.ui.document and device_sync.syncReadingDataQuietly then
+            return device_sync:syncReadingDataQuietly()
         end
-        if not report then logger.dbg("ReadwiseReader:runDeviceSync: skipped", err) end
-        return report
+        return nil
+    end
+
+    function R:syncDocumentReading(path, include_annotations, checkpoint)
+        checkpoint = checkpoint or function() return false end
+        local lines = {}
+        local function run(number, label, fn)
+            if checkpoint(number - 1, include_annotations and 4 or 3, label) then return false end
+            local ok, result, err = pcall(fn)
+            if not ok or err then
+                local failure = ok and err or result
+                if failure then table.insert(lines, label .. ": " .. tostring(failure)) end
+            end
+            return true
+        end
+        local doc_id = self:getReaderIdentity(path)
+        if not run(1, "Reading position", function()
+            local device = self:deviceSync()
+            local _, err
+            if device and device.syncPathQuietly then _, err = device:syncPathQuietly(path, "position") end
+            if doc_id and self.sync_reading_progress and self:hasAccessToken() then
+                if self:isDocumentOpen(path) then
+                    self:pullProgressOnOpen(doc_id, path, self:currentPageNumber())
+                end
+                local percent, _, finished
+                if self:isDocumentOpen(path) then
+                    percent, finished = self:getCurrentLocalProgress(path)
+                else
+                    percent, _, finished = self:readLocalProgressState(path)
+                end
+                self:pushReadingProgress(doc_id, percent, nil, nil, finished)
+            end
+            return true, err
+        end) then return lines, true end
+        if not run(2, "Sending highlights to Readwise", function()
+            if self:hasAccessToken() then
+                return self:exportHighlights(nil, { files = { [path] = true } })
+            end
+        end) then return lines, true end
+        if not run(3, "Document note", function()
+            if doc_id and self:hasAccessToken() then self:syncBookNotes(nil, doc_id) end
+        end) then return lines, true end
+        if include_annotations and not run(4, "Highlights between devices", function()
+            local _, import_error = self:importOpenReaderHighlights(path)
+            local device = self:deviceSync()
+            if device and device.syncPathQuietly then
+                local result, err = device:syncPathQuietly(path, "annotations")
+                return result, err or import_error
+            end
+            return true, import_error
+        end) then return lines, true end
+        return lines, false
+    end
+
+    function R:runDocumentReading(path, include_annotations, checkpoint)
+        local lines, cancelled = self:syncDocumentReading(path, include_annotations, checkpoint)
+        if cancelled then
+            table.insert(lines, "Remaining steps can run at the next sync.")
+        end
+        return lines, cancelled
     end
 
     -- ------------------------------------------------------------------
@@ -186,8 +243,15 @@ function SyncModes.install(R, deps)
 
     -- Runs inside a sync coroutine. kinds = "books" limits positions and
     -- highlights to books. Returns a report the callers turn into lines.
-    function R:syncReadingData(kinds)
+    function R:syncReadingData(kinds, checkpoint)
         local report = { highlights = 0, tags = 0, lines = {} }
+        local function stop(done, label)
+            if not checkpoint or not checkpoint(done, 6, label) then return false end
+            report.cancelled = true
+            self:hideProgress()
+            return true
+        end
+        if stop(0, "Reading positions") then return report end
 
         self:flushPendingLinkSaves(false)
         self:flushPendingTagUpdates(false)
@@ -195,21 +259,14 @@ function SyncModes.install(R, deps)
         step("progress notes", function() self:cleanupProgressNotes() end)
 
         self:showProgress("Syncing reading positions…")
+        step("device positions", function() return self:runDeviceSync("position") end)
         local positions = step("positions", function() return self:syncLocalPositions(kinds) end)
         if positions and positions.seeded + positions.pushed > 0 then
             table.insert(report.lines, string.format("Reading positions: %d updated here, %d sent",
                 positions.seeded, positions.pushed))
         end
 
-        -- Highlights from the other reader first, so one that already
-        -- reached Reader from there is recognised, not placed again.
-        self:showProgress("Syncing highlights between your readers…")
-        local device = self:runDeviceSync()
-        if device and ((device.sent or 0) + (device.received or 0)) > 0 then
-            table.insert(report.lines, string.format("Between readers: %d sent, %d updated here",
-                device.sent or 0, device.received or 0))
-        end
-
+        if stop(1, "Sending highlights to Readwise") then return report end
         self.export_highlights_at_sync = self:automationMode("send_highlights") ~= "manual"
         local export_now = false
         self:runAutomated("send_highlights", "Send highlights to Readwise now?", function() export_now = true end)
@@ -255,6 +312,7 @@ function SyncModes.install(R, deps)
             end
         end
 
+        if stop(2, "Document notes") then return report end
         if self.syncBookNotes then
             local notes = step("book notes", function() return self:syncBookNotes(kinds) end)
             if notes and (notes.sent + notes.received) > 0 then
@@ -267,6 +325,18 @@ function SyncModes.install(R, deps)
             end
         end
 
+        if kinds then
+            if stop(3, "Highlights between devices") then return report end
+            local device = self:runDeviceSync("annotations", checkpoint and function(done, total, item)
+                return stop(3, item or "Highlights between devices")
+            end)
+            if report.cancelled then return report end
+            if device and ((device.sent or 0) + (device.received or 0)) > 0 then
+                table.insert(report.lines, string.format("Between readers: %d sent, %d updated here",
+                    device.sent or 0, device.received or 0))
+            end
+        end
+        if stop(4, "Readwise Books") then return report end
         -- Readwise Books: status, rating and dates of books here. Opening and
         -- closing a book already sends its own changes, so a sync within a
         -- few minutes of the last one skips the full library request.
@@ -282,10 +352,6 @@ function SyncModes.install(R, deps)
             books_report.sessions = step("sessions", function() return self:syncSessions() end) or 0
         end
 
-        -- Reader ids written onto highlights travel to the other reader now.
-        if (self.reader_ids_stamped or 0) > 0 and device then
-            self:runDeviceSync()
-        end
         self:hideProgress()
         return report
     end
@@ -313,6 +379,12 @@ function SyncModes.install(R, deps)
 
     function R:runReadingDataSync()
         if not self:validateSettings() then return end
+        local book = self:getCurrentLocalBook()
+        if book then
+            local lines = self:runDocumentReading(book.filepath, false)
+            self:showSyncSummary("Quick sync", lines)
+            return
+        end
         local reading = self:syncReadingData()
         local lines = reading.lines
         local books_line = booksLine(reading.books_report)
@@ -397,7 +469,29 @@ function SyncModes.install(R, deps)
             return
         end
         NetworkMgr:runWhenOnline(function()
-            self:synchronize(mode, quiet)
+            local device = self:deviceSync()
+            local book = self:getCurrentLocalBook()
+            if mode == "all" and not quiet and device and device.runManualWork then
+                device:runManualWork("Sync all", function(checkpoint)
+                    if book then
+                        if not self:isDocumentOpen(book.filepath) then return nil, "Document closed" end
+                        return self:runDocumentReading(book.filepath, true, checkpoint)
+                    end
+                    self:synchronize(mode, quiet, checkpoint)
+                    return {}
+                end, function(lines, err, cancelled)
+                    if not lines then
+                        self:showSyncSummary("Sync stopped", { tostring(err) })
+                    elseif book or cancelled then
+                        self:showSyncSummary(cancelled and "Sync stopped" or "Sync complete", lines)
+                    end
+                end, true)
+            elseif book and mode ~= "reading" then
+                local lines = self:runDocumentReading(book.filepath, mode == "all")
+                self:showSyncSummary("Reading data synced", lines)
+            else
+                self:synchronize(mode, quiet)
+            end
         end)
     end
 
@@ -427,12 +521,6 @@ function SyncModes.install(R, deps)
         if doc_id and self.syncBookNotes then
             local notes = step("book note", function() return self:syncBookNotes(nil, doc_id) end)
             if notes and notes.sent + notes.received > 0 then table.insert(lines, "Book note synced") end
-        end
-        if (self.reader_ids_stamped or 0) > 0 then
-            local device_sync = self.ui and self.ui.device_sync
-            if device_sync and device_sync.syncPathQuietly then
-                step("Device Sync (one book)", function() return device_sync:syncPathQuietly(filepath) end)
-            end
         end
         self:hideProgress()
         if #lines > 0 then
